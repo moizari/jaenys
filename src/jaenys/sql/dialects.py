@@ -12,6 +12,8 @@ connection (psycopg, PyMySQL, pyodbc, oracledb, sqlite3, ...) and pass it in.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
@@ -22,6 +24,7 @@ __all__ = [
     "SQLITE",
     "POSTGRESQL",
     "MYSQL",
+    "TIDB",
     "MSSQL",
     "ORACLE",
     "GENERIC_ANSI",
@@ -32,11 +35,198 @@ __all__ = [
 
 _PARAMSTYLES = {"qmark", "format", "pyformat", "numeric", "named"}
 _IDENTIFIER_CASES = {"preserve", "upper", "lower"}
+_QUOTE_PAIRS = {('"', '"'), ("`", "`"), ("[", "]")}
+_SAFE_DUMMY_FROM = re.compile(r" FROM [A-Za-z_][A-Za-z0-9_]*\Z", re.IGNORECASE)
+_SAFE_SCHEMA_EXPR = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\(\))?\Z")
+
+
+def _qmark_parts(
+    sql: str,
+    *,
+    bracket_identifiers: bool = False,
+    postgres_dollar_quotes: bool = False,
+    mysql_dash_comments: bool = False,
+    mysql_hash_comments: bool = False,
+    backslash_escapes: bool = False,
+    nested_block_comments: bool = False,
+    postgres_question_operators: bool = False,
+    oracle_alternative_quotes: bool = False,
+) -> list[str]:
+    """Split on bind markers while preserving SQL literals and comments."""
+
+    parts: list[str] = []
+    current: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        character = sql[index]
+        if oracle_alternative_quotes:
+            quote_opener = -1
+            if (
+                character in {"q", "Q"}
+                and index + 2 < length
+                and sql[index + 1] == "'"
+                and (index == 0 or not (sql[index - 1].isalnum() or sql[index - 1] == "_"))
+            ):
+                quote_opener = index + 2
+            elif (
+                character in {"n", "N"}
+                and index + 3 < length
+                and sql[index + 1] in {"q", "Q"}
+                and sql[index + 2] == "'"
+                and (index == 0 or not (sql[index - 1].isalnum() or sql[index - 1] == "_"))
+            ):
+                quote_opener = index + 3
+            if quote_opener >= 0 and not sql[quote_opener].isspace():
+                opener = sql[quote_opener]
+                closer = {"[": "]", "{": "}", "(": ")", "<": ">"}.get(opener, opener)
+                end = sql.find(closer + "'", quote_opener + 1)
+                if end < 0:
+                    current.append(sql[index:])
+                    index = length
+                else:
+                    end += 2
+                    current.append(sql[index:end])
+                    index = end
+                continue
+        if character == "?":
+            # A doubled marker escapes a literal question mark while
+            # converting to a non-qmark driver style. It is needed for
+            # operators whose spelling would otherwise look like a bind.
+            if index + 1 < length and sql[index + 1] == "?":
+                current.append("?")
+                index += 2
+                continue
+            if postgres_question_operators and index + 1 < length and sql[index + 1] in {"|", "&"}:
+                current.append(sql[index : index + 2])
+                index += 2
+                continue
+            parts.append("".join(current))
+            current.clear()
+            index += 1
+            continue
+        if character in ("'", '"', "`"):
+            delimiter = character
+            postgres_escape_string = (
+                postgres_dollar_quotes
+                and delimiter == "'"
+                and index > 0
+                and sql[index - 1] in {"E", "e"}
+                and (index < 2 or not (sql[index - 2].isalnum() or sql[index - 2] == "_"))
+            )
+            current.append(character)
+            index += 1
+            while index < length:
+                current.append(sql[index])
+                if (
+                    (backslash_escapes or postgres_escape_string)
+                    and sql[index] == "\\"
+                    and index + 1 < length
+                ):
+                    current.append(sql[index + 1])
+                    index += 2
+                    continue
+                if sql[index] == delimiter:
+                    if index + 1 < length and sql[index + 1] == delimiter:
+                        current.append(sql[index + 1])
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if bracket_identifiers and character == "[":
+            current.append(character)
+            index += 1
+            while index < length:
+                current.append(sql[index])
+                if sql[index] == "]":
+                    if index + 1 < length and sql[index + 1] == "]":
+                        current.append(sql[index + 1])
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            continue
+        if (
+            postgres_dollar_quotes
+            and character == "$"
+            and (index == 0 or not (sql[index - 1].isalnum() or sql[index - 1] in {"_", "$"}))
+        ):
+            delimiter_match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", sql[index:])
+            if delimiter_match is not None:
+                delimiter = delimiter_match.group(0)
+                end = sql.find(delimiter, index + len(delimiter))
+                if end < 0:
+                    current.append(sql[index:])
+                    index = length
+                else:
+                    end += len(delimiter)
+                    current.append(sql[index:end])
+                    index = end
+                continue
+        if character == "-" and index + 1 < length and sql[index + 1] == "-":
+            if mysql_dash_comments and (index + 2 >= length or not sql[index + 2].isspace()):
+                current.append("--")
+                index += 2
+                continue
+            newline = sql.find("\n", index + 2)
+            if newline < 0:
+                current.append(sql[index:])
+                index = length
+            else:
+                current.append(sql[index : newline + 1])
+                index = newline + 1
+            continue
+        if mysql_hash_comments and character == "#":
+            newline = sql.find("\n", index + 1)
+            if newline < 0:
+                current.append(sql[index:])
+                index = length
+            else:
+                current.append(sql[index : newline + 1])
+                index = newline + 1
+            continue
+        if character == "/" and index + 1 < length and sql[index + 1] == "*":
+            if nested_block_comments:
+                start = index
+                depth = 1
+                index += 2
+                while index < length and depth:
+                    if sql.startswith("/*", index):
+                        depth += 1
+                        index += 2
+                    elif sql.startswith("*/", index):
+                        depth -= 1
+                        index += 2
+                    else:
+                        index += 1
+                current.append(sql[start:index])
+            else:
+                end = sql.find("*/", index + 2)
+                if end < 0:
+                    current.append(sql[index:])
+                    index = length
+                else:
+                    current.append(sql[index : end + 2])
+                    index = end + 2
+            continue
+        current.append(character)
+        index += 1
+    parts.append("".join(current))
+    return parts
+
 
 # Introspection strategies (how table/column existence is discovered).
 INTROSPECTION_SQLITE = "sqlite"  # sqlite_master + PRAGMA table_info
 INTROSPECTION_INFORMATION_SCHEMA = "information_schema"
 INTROSPECTION_ORACLE = "oracle"  # all_tables / all_tab_columns
+_INTROSPECTION_STRATEGIES = {
+    INTROSPECTION_SQLITE,
+    INTROSPECTION_INFORMATION_SCHEMA,
+    INTROSPECTION_ORACLE,
+}
 
 
 @dataclass(frozen=True)
@@ -70,19 +260,38 @@ class Dialect:
     current_schema_expr: str | None = None
 
     def __post_init__(self) -> None:
+        validate_name(self.name, kind="dialect name")
         if self.paramstyle not in _PARAMSTYLES:
             raise RedactionDriftError(
                 f"unknown paramstyle {self.paramstyle!r}; expected one of {sorted(_PARAMSTYLES)}"
             )
+        if isinstance(self.max_in_params, bool) or not isinstance(self.max_in_params, int):
+            raise RedactionDriftError("max_in_params must be an integer")
         if self.max_in_params < 1:
             raise RedactionDriftError("max_in_params must be at least 1")
+        if isinstance(self.max_statement_params, bool) or not isinstance(
+            self.max_statement_params, int
+        ):
+            raise RedactionDriftError("max_statement_params must be an integer")
         if self.max_statement_params < 1:
             raise RedactionDriftError("max_statement_params must be at least 1")
+        if self.max_in_params > self.max_statement_params:
+            raise RedactionDriftError("max_in_params must not exceed max_statement_params")
         if self.identifier_case not in _IDENTIFIER_CASES:
             raise RedactionDriftError(
                 f"unknown identifier_case {self.identifier_case!r}; "
                 f"expected one of {sorted(_IDENTIFIER_CASES)}"
             )
+        if self.introspection not in _INTROSPECTION_STRATEGIES:
+            raise RedactionDriftError(f"unknown introspection strategy {self.introspection!r}")
+        if (self.quote_open, self.quote_close) not in _QUOTE_PAIRS:
+            raise RedactionDriftError("SQL identifier quote delimiters are not supported")
+        if self.dummy_from and not _SAFE_DUMMY_FROM.fullmatch(self.dummy_from):
+            raise RedactionDriftError("dummy_from must be one safe FROM clause")
+        if self.current_schema_expr is not None and not _SAFE_SCHEMA_EXPR.fullmatch(
+            self.current_schema_expr
+        ):
+            raise RedactionDriftError("current_schema_expr must be one safe SQL name or call")
 
     # -- identifiers --------------------------------------------------------
 
@@ -143,33 +352,80 @@ class Dialect:
         placeholder by construction.
         """
 
-        expected = sql.count("?")
-        if expected != len(params):
+        if not isinstance(sql, str) or not sql.strip():
+            raise RedactionDriftError("SQL must be a non-empty string")
+        if isinstance(params, (str, bytes, bytearray, Mapping)):
+            raise RedactionDriftError("SQL parameters must be a positional collection")
+        try:
+            stable_params = tuple(params)
+        except Exception:
             raise RedactionDriftError(
-                f"placeholder/parameter mismatch: {expected} placeholders, {len(params)} params"
+                "SQL parameters must be a finite positional collection"
+            ) from None
+        parameter_count = len(stable_params)
+        if parameter_count > self.max_statement_params:
+            raise RedactionDriftError(
+                f"{parameter_count} parameters exceed the {self.name} per-statement "
+                f"budget of {self.max_statement_params}"
+            )
+        parts = _qmark_parts(
+            sql,
+            bracket_identifiers=self.quote_open == "[",
+            postgres_dollar_quotes=self.name in {"postgresql", "redshift"},
+            mysql_dash_comments=self.name in {"mysql", "tidb", "vitess"},
+            mysql_hash_comments=self.name in {"mysql", "tidb", "vitess"},
+            backslash_escapes=self.name in {"mysql", "tidb", "vitess"},
+            nested_block_comments=self.name in {"postgresql", "redshift", "mssql"},
+            postgres_question_operators=self.name in {"postgresql", "redshift"},
+            oracle_alternative_quotes=self.name == "oracle",
+        )
+        expected = len(parts) - 1
+        if expected != parameter_count:
+            raise RedactionDriftError(
+                f"placeholder/parameter mismatch: {expected} placeholders, {parameter_count} params"
             )
         if self.paramstyle == "qmark":
-            return sql, tuple(params)
+            collapsed_parts = _qmark_parts(
+                sql.replace("??", "?"),
+                bracket_identifiers=self.quote_open == "[",
+                postgres_dollar_quotes=self.name in {"postgresql", "redshift"},
+                mysql_dash_comments=self.name in {"mysql", "tidb", "vitess"},
+                mysql_hash_comments=self.name in {"mysql", "tidb", "vitess"},
+                backslash_escapes=self.name in {"mysql", "tidb", "vitess"},
+                nested_block_comments=self.name in {"postgresql", "redshift", "mssql"},
+                postgres_question_operators=self.name in {"postgresql", "redshift"},
+                oracle_alternative_quotes=self.name == "oracle",
+            )
+            if len(collapsed_parts) > len(parts):
+                raise RedactionDriftError(
+                    "a qmark driver cannot escape a bare question-mark operator; "
+                    "use a driver with a non-qmark parameter style"
+                )
+            return sql, stable_params
         if self.paramstyle == "format":
-            return sql.replace("?", "%s"), tuple(params)
+            return "%s".join(part.replace("%", "%%") for part in parts), stable_params
 
-        parts = sql.split("?")
         if self.paramstyle == "numeric":
             rendered = "".join(
-                part + (f":{index + 1}" if index < len(params) else "")
+                part + (f":{index + 1}" if index < parameter_count else "")
                 for index, part in enumerate(parts)
             )
-            return rendered, tuple(params)
-        names = [f"p{index}" for index in range(len(params))]
+            return rendered, stable_params
+        names = [f"p{index}" for index in range(parameter_count)]
         if self.paramstyle == "named":
-            token = ":{}"
+            # named-style drivers (oracledb, cx_Oracle) bind ":name" directly
+            # and never run %-interpolation over the statement, so doubling
+            # "%" here would corrupt a literal instead of escaping anything.
+            rendered = "".join(
+                part + (f":{names[index]}" if index < parameter_count else "")
+                for index, part in enumerate(parts)
+            )
         else:  # pyformat
-            token = "%({})s"
-        rendered = "".join(
-            part + (token.format(names[index]) if index < len(params) else "")
-            for index, part in enumerate(parts)
-        )
-        return rendered, {name: value for name, value in zip(names, params)}
+            rendered = "".join(
+                part.replace("%", "%%") + (f"%({names[index]})s" if index < parameter_count else "")
+                for index, part in enumerate(parts)
+            )
+        return rendered, {name: value for name, value in zip(names, stable_params)}
 
 
 # max_statement_params: modern SQLite allows 32766 bound variables (999 before
@@ -200,6 +456,7 @@ MYSQL = Dialect(
     # MySQL before 8.0.19 and every MariaDB reject a WHERE with no FROM.
     dummy_from=" FROM DUAL",
 )
+TIDB = replace(MYSQL, name="tidb")
 MSSQL = Dialect(
     name="mssql",
     paramstyle="qmark",
@@ -217,6 +474,8 @@ ORACLE = Dialect(
     identifier_case="upper",
 )
 GENERIC_ANSI = Dialect(name="generic_ansi", paramstyle="qmark", max_statement_params=2000)
+_REDSHIFT = replace(POSTGRESQL, name="redshift")
+_VITESS = replace(MYSQL, name="vitess")
 
 
 def generic_ansi(paramstyle: str = "qmark") -> Dialect:
@@ -233,14 +492,14 @@ DIALECTS: dict[str, Dialect] = {
     "postgresql": POSTGRESQL,
     "postgres": POSTGRESQL,
     "cockroachdb": POSTGRESQL,
-    "redshift": POSTGRESQL,
+    "redshift": _REDSHIFT,
     "alloydb": POSTGRESQL,
     "aurora-postgresql": POSTGRESQL,
     "mysql": MYSQL,
     "mariadb": MYSQL,
-    "tidb": MYSQL,
+    "tidb": TIDB,
     "aurora-mysql": MYSQL,
-    "vitess": MYSQL,
+    "vitess": _VITESS,
     "mssql": MSSQL,
     "sqlserver": MSSQL,
     "azure-sql": MSSQL,

@@ -14,6 +14,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.jaenys.json
 
 # OS noise
 desktop.ini

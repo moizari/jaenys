@@ -9,9 +9,9 @@ mile: an application serving users. Three rules make an integration safe:
      exactly the queries routed through it; a raw query that skips the
      predicate returns everything. Make skipping impossible by
      construction: no other code touches the store.
-  2. BLUR IS THE UI'S JOB -- deliverable-but-flagged rows arrive marked
-     ``"blurred": true``; the engine never alters text. The app decides
-     what a blur looks like (fog, collapse, tap-to-reveal).
+  2. BLUR NEEDS A SAFE VIEW -- deliverable-but-flagged rows are marked
+     ``"blurred": true``. This app replaces their text before returning
+     them, so the raw value never reaches an ordinary client.
   3. A REFUSAL IS NOT A CRASH -- when the layers drift, the chokepoint
      raises RedactionDriftError. The route answers "temporarily unavailable"
      (a 503), the app stays up, and service resumes the moment the span
@@ -71,7 +71,7 @@ def run_derivation(primary_path: Path, span_path: Path) -> None:
     with closing(sqlite3.connect(primary_path)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT record_id, sent_at, body FROM records ORDER BY sent_at, record_id"
+            "SELECT record_id, sent_at, body, sensitive FROM records ORDER BY sent_at, record_id"
         ).fetchall()
     layers = derive_layers(
         rows,
@@ -80,9 +80,9 @@ def run_derivation(primary_path: Path, span_path: Path) -> None:
         id_key="record_id",
         text_key="body",
         at_key="sent_at",
+        flag_key="sensitive",
     )
-    sqlite.write_flags(primary_path, layers)  # flags + drift witness
-    sqlite.write_span_layer(span_path, layers)
+    sqlite.rebuild_layers(primary_path, span_path, layers)
 
 
 # ---- app side: rules 1-3 ---------------------------------------------------
@@ -97,14 +97,20 @@ def fetch_conversation(primary_path: Path, span_path: Path) -> list[dict]:
     """
 
     with closing(sqlite.open_readonly(primary_path)) as conn:
-        with sqlite.attached_guard(conn, span_path) as guard:
+        conn.row_factory = sqlite3.Row
+        with sqlite.guarded_read(conn, span_path) as guard:
             predicate = guard.predicate("m", include_blur=True)
-            cursor = conn.execute(
-                f"SELECT m.* FROM records m WHERE {predicate.sql} ORDER BY m.record_id",
-                predicate.params,
+            rows = predicate.fetchall(
+                "SELECT m.* FROM {primary} m WHERE {predicate} ORDER BY m.record_id"
             )
-            cursor.row_factory = sqlite3.Row
-            return [dict(row) for row in cursor.fetchall()]
+            result = []
+            for raw_row in rows:
+                row = dict(raw_row)
+                row["blurred"] = bool(row["sensitive"])
+                if row["blurred"]:
+                    row["body"] = "[redacted]"
+                result.append(row)
+            return result
 
 
 def get_messages_route(primary_path: Path, span_path: Path) -> dict:
@@ -116,29 +122,28 @@ def get_messages_route(primary_path: Path, span_path: Path) -> dict:
 
     try:
         rows = fetch_conversation(primary_path, span_path)
-    except RedactionDriftError as exc:
+    except RedactionDriftError:
         return {
             "status": 503,
-            "body": {"error": "content temporarily unavailable", "detail": str(exc)},
+            "body": {"error": "content temporarily unavailable"},
         }
     return {
         "status": 200,
         "body": [
-            {"id": row["record_id"], "text": row["body"], "blurred": bool(row["sensitive"])}
-            for row in rows
+            {"id": row["record_id"], "text": row["body"], "blurred": row["blurred"]} for row in rows
         ],
     }
 
 
 def render_like_a_ui(response: dict) -> None:
-    """Rule 2: the frontend decides what a blur looks like."""
+    """Rule 2: the frontend renders the already-redacted blur view."""
 
     if response["status"] != 200:
         print(f"  HTTP {response['status']}: {response['body']['error']}")
         print("  shown to the user as: 'This page is being re-checked, try again soon.'")
         return
     for item in response["body"]:
-        shown = "[blurred -- tap to reveal]" if item["blurred"] else item["text"]
+        shown = "[redacted]" if item["blurred"] else item["text"]
         print(f"  #{item['id']:>2}  {shown}")
 
 

@@ -13,13 +13,20 @@ from pathlib import Path
 
 import pytest
 
-from jaenys import RedactionDriftError
+import jaenys.sql.guard as sql_guard_module
+
+from jaenys import RedactionDriftError, SchemaMapping
 from jaenys.cli import main as cli_main
 from jaenys.derivation import DerivedLayers, Session
 from jaenys.sql import filter_visible_ids, normal_record_predicate, sqlite
 from jaenys.sql.dialects import SQLITE
 from jaenys.sql.guard import not_in_span_predicate, status as guard_status
 from tests.conftest import build_primary_db, create_mirror_table, create_span_member_table
+
+
+def test_sql_flag_coercion_accepts_driver_returned_booleans() -> None:
+    assert sql_guard_module._coerce_sql_flag(False, origin="records") == 0
+    assert sql_guard_module._coerce_sql_flag(True, origin="records") == 1
 
 
 def test_filter_visible_ids_stays_under_param_budget_with_large_span_set(
@@ -48,7 +55,7 @@ def test_predicate_refuses_over_statement_parameter_budget() -> None:
     letting the driver fail opaquely at execute time (MSSQL caps ~2100).
     """
 
-    tiny = dataclasses.replace(SQLITE, max_statement_params=4)
+    tiny = dataclasses.replace(SQLITE, max_in_params=4, max_statement_params=4)
     with pytest.raises(RedactionDriftError, match="parameter budget"):
         not_in_span_predicate("r", [1, 2, 3, 4, 5], dialect=tiny)
     # Exactly at the budget: allowed.
@@ -56,10 +63,11 @@ def test_predicate_refuses_over_statement_parameter_budget() -> None:
     assert predicate.params == (1, 2, 3, 4)
 
 
-def test_normal_record_predicate_propagates_budget_refusal() -> None:
-    tiny = dataclasses.replace(SQLITE, max_statement_params=2)
-    with pytest.raises(RedactionDriftError, match="parameter budget"):
+def test_normal_record_predicate_refuses_before_rendering_ids() -> None:
+    tiny = dataclasses.replace(SQLITE, max_in_params=2, max_statement_params=2)
+    with pytest.raises(RedactionDriftError) as caught:
         normal_record_predicate("r", [1, 2, 3], dialect=tiny)
+    assert caught.value.code == "unchecked_sql_predicate"
 
 
 def test_status_stays_under_param_budget_with_large_span_set(
@@ -112,30 +120,22 @@ def test_attached_guard_refuses_null_flag_rows(store_pair: tuple[Path, Path]) ->
     """A NULL primary flag refuses the whole attached serve path."""
 
     primary, span = store_pair
-    conn = sqlite3.connect(primary)
-    conn.execute(
-        "CREATE TABLE records ("
-        "record_id INTEGER PRIMARY KEY,"
-        "body TEXT NOT NULL,"
-        "sensitive INTEGER)"  # no NOT NULL constraint
-    )
-    conn.executemany(
-        "INSERT INTO records (record_id, body, sensitive) VALUES (?, ?, ?)",
-        [(1, "normal", 0), (2, "standalone flagged", 1), (3, "never classified", None)],
-    )
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute(
+            "CREATE TABLE records ("
+            "record_id INTEGER PRIMARY KEY,"
+            "body TEXT NOT NULL,"
+            "sensitive INTEGER)"  # no NOT NULL constraint
+        )
+        conn.executemany(
+            "INSERT INTO records (record_id, body, sensitive) VALUES (?, ?, ?)",
+            [(1, "normal", 0), (2, "standalone flagged", 1), (3, "never classified", None)],
+        )
+        conn.commit()
     create_span_member_table(span, [])
     create_mirror_table(span, flagged_ids=[2], span_ids=[])
 
-    id_predicate = normal_record_predicate("r", [], include_blur=True)
     with closing(sqlite.open_readonly(primary)) as conn:
-        rows = conn.execute(
-            f"SELECT r.record_id FROM records r WHERE {id_predicate.sql} ORDER BY r.record_id",
-            id_predicate.params,
-        ).fetchall()
-        assert [row[0] for row in rows] == [1, 2]
-
         with pytest.raises(RedactionDriftError, match="flag that is not 0 or 1"):
             with sqlite.attached_guard(conn, span):
                 pass
@@ -163,10 +163,9 @@ def test_attached_guard_non_uri_connection_serves_or_names_the_culprit(
         try:
             with sqlite.attached_guard(conn, span) as guard:
                 predicate = guard.predicate("r")
-                rows = conn.execute(
-                    f"SELECT r.record_id FROM records r WHERE {predicate.sql} ORDER BY 1",
-                    predicate.params,
-                ).fetchall()
+                rows = predicate.fetchall(
+                    "SELECT r.record_id FROM {primary} r WHERE {predicate} ORDER BY 1"
+                )
                 assert [row[0] for row in rows] == [ids[0], ids[1]]  # span row hidden
         except RedactionDriftError as exc:
             assert "uri=True" in str(exc)
@@ -182,18 +181,64 @@ def test_junk_span_member_id_refuses_at_load(store_pair: tuple[Path, Path]) -> N
 
     primary, span = store_pair
     build_primary_db(primary, [0, 0])
-    conn = sqlite3.connect(span)
-    conn.execute(
-        "CREATE TABLE span_members ("
-        "span_id INTEGER NOT NULL,"
-        "record_id INTEGER NOT NULL,"
-        "position INTEGER NOT NULL)"
-    )
-    conn.execute("INSERT INTO span_members VALUES (1, 'garbage-id', 1)")
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(span)) as conn:
+        conn.execute(
+            "CREATE TABLE span_members ("
+            "span_id INTEGER NOT NULL,"
+            "record_id INTEGER NOT NULL,"
+            "position INTEGER NOT NULL)"
+        )
+        conn.execute("INSERT INTO span_members VALUES (1, 'garbage-id', 1)")
+        conn.commit()
+    create_mirror_table(span, span_ids=[])
 
     with pytest.raises(RedactionDriftError, match="record id is not an integer"):
+        sqlite.load_guard(span)
+
+
+def test_null_span_member_id_refuses_at_load(store_pair: tuple[Path, Path]) -> None:
+    _primary, span = store_pair
+    with closing(sqlite3.connect(span)) as conn:
+        conn.execute(
+            "CREATE TABLE span_members (span_id INTEGER, record_id INTEGER, position INTEGER)"
+        )
+        conn.execute("INSERT INTO span_members VALUES (1, NULL, 1)")
+        conn.commit()
+    create_mirror_table(span, span_ids=[])
+
+    with pytest.raises(RedactionDriftError, match="record id is missing"):
+        sqlite.load_guard(span)
+
+
+def test_versioned_span_member_without_a_group_refuses(
+    store_pair: tuple[Path, Path],
+) -> None:
+    primary, span = store_pair
+    ids = build_primary_db(primary, [0, 0, 0])
+    create_span_member_table(span, [ids[1]], span_id=5, version_id=2)
+    create_mirror_table(span, span_ids=[ids[1]])
+    with closing(sqlite3.connect(span)) as conn:
+        conn.execute("DELETE FROM spans WHERE span_id = 5")
+        conn.commit()
+
+    with pytest.raises(RedactionDriftError, match="no matching group"):
+        sqlite.load_guard(span)
+
+
+def test_null_span_version_refuses(store_pair: tuple[Path, Path]) -> None:
+    primary, span = store_pair
+    ids = build_primary_db(primary, [0, 0])
+    with closing(sqlite3.connect(span)) as conn:
+        conn.execute("CREATE TABLE spans (span_id INTEGER, source_version_id INTEGER)")
+        conn.execute("INSERT INTO spans VALUES (1, NULL)")
+        conn.execute(
+            "CREATE TABLE span_members (span_id INTEGER, record_id INTEGER, position INTEGER)"
+        )
+        conn.execute("INSERT INTO span_members VALUES (1, ?, 1)", (ids[1],))
+        conn.commit()
+    create_mirror_table(span, span_ids=[ids[1]])
+
+    with pytest.raises(RedactionDriftError, match="span group version is missing"):
         sqlite.load_guard(span)
 
 
@@ -201,11 +246,12 @@ def test_attached_guard_refuses_non_integer_primary_record_id(
     store_pair: tuple[Path, Path],
 ) -> None:
     primary, span = store_pair
-    conn = sqlite3.connect(primary)
-    conn.execute("CREATE TABLE records (record_id TEXT PRIMARY KEY, sensitive INTEGER NOT NULL)")
-    conn.execute("INSERT INTO records VALUES ('not-an-integer', 0)")
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute(
+            "CREATE TABLE records (record_id TEXT PRIMARY KEY, sensitive INTEGER NOT NULL)"
+        )
+        conn.execute("INSERT INTO records VALUES ('not-an-integer', 0)")
+        conn.commit()
     create_span_member_table(span, [])
     create_mirror_table(span, span_ids=[])
 
@@ -221,11 +267,12 @@ def test_attached_guard_refuses_out_of_domain_primary_flag(
     store_pair: tuple[Path, Path],
 ) -> None:
     primary, span = store_pair
-    conn = sqlite3.connect(primary)
-    conn.execute("CREATE TABLE records (record_id INTEGER PRIMARY KEY, sensitive INTEGER NOT NULL)")
-    conn.executemany("INSERT INTO records VALUES (?, ?)", [(1, 0), (2, 2)])
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute(
+            "CREATE TABLE records (record_id INTEGER PRIMARY KEY, sensitive INTEGER NOT NULL)"
+        )
+        conn.executemany("INSERT INTO records VALUES (?, ?)", [(1, 0), (2, 2)])
+        conn.commit()
     create_span_member_table(span, [])
     create_mirror_table(span, span_ids=[])
 
@@ -241,11 +288,10 @@ def test_attached_guard_refuses_duplicate_primary_record_id(
     """A non-unique id cannot address a flag or a span to one record."""
 
     primary, span = store_pair
-    conn = sqlite3.connect(primary)
-    conn.execute("CREATE TABLE records (record_id INTEGER, sensitive INTEGER NOT NULL)")
-    conn.executemany("INSERT INTO records VALUES (?, ?)", [(1, 0), (1, 0)])
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("CREATE TABLE records (record_id INTEGER, sensitive INTEGER NOT NULL)")
+        conn.executemany("INSERT INTO records VALUES (?, ?)", [(1, 0), (1, 0)])
+        conn.commit()
     create_span_member_table(span, [])
     create_mirror_table(span, span_ids=[])
 
@@ -255,13 +301,29 @@ def test_attached_guard_refuses_duplicate_primary_record_id(
                 pass
 
 
+def test_attached_guard_refuses_canonical_duplicate_primary_ids(
+    store_pair: tuple[Path, Path],
+) -> None:
+    primary, span = store_pair
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("CREATE TABLE records (record_id TEXT, sensitive INTEGER NOT NULL)")
+        conn.executemany("INSERT INTO records VALUES (?, 0)", [("1",), ("01",)])
+        conn.commit()
+    create_span_member_table(span, [])
+    create_mirror_table(span, span_ids=[])
+
+    with closing(sqlite.open_readonly(primary)) as conn:
+        with pytest.raises(RedactionDriftError, match="not unique after integer conversion"):
+            with sqlite.attached_guard(conn, span):
+                pass
+
+
 def test_attached_guard_names_a_row_missing_its_id(store_pair: tuple[Path, Path]) -> None:
     primary, span = store_pair
-    conn = sqlite3.connect(primary)
-    conn.execute("CREATE TABLE records (record_id INTEGER, sensitive INTEGER NOT NULL)")
-    conn.execute("INSERT INTO records VALUES (NULL, 0)")
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("CREATE TABLE records (record_id INTEGER, sensitive INTEGER NOT NULL)")
+        conn.execute("INSERT INTO records VALUES (NULL, 0)")
+        conn.commit()
     create_span_member_table(span, [])
     create_mirror_table(span, span_ids=[])
 
@@ -340,18 +402,24 @@ def test_status_and_cli_report_corrupt_flag_as_unhealthy(
     conn.commit()
     conn.close()
 
-    with pytest.raises(RedactionDriftError, match="flag that is not 0 or 1") as excinfo:
-        sqlite.status(primary, span)
-    assert "record 1" not in str(excinfo.value)
+    report = sqlite.status(primary, span)
+    assert report["layers_in_sync"] is False
+    assert "flag that is not 0 or 1" in report["refusal"]
+    assert report["refusal_code"] == "primary_flags_malformed"
+    # The report still carries counts alongside the refusal.
+    assert report["primary_db"]["records"] == 1
+    # Refusals stay content-free: no record is named.
+    assert "record 1" not in report["refusal"]
 
     exit_code = cli_main(["--primary-db", str(primary), "--span-db", str(span)])
     captured = capsys.readouterr()
     assert exit_code == 1
-    assert captured.out == ""
-    assert "a record in records has a flag that is not 0 or 1" in captured.err
+    assert captured.err == ""
+    # The JSON report, refusal included, goes to stdout.
+    assert "a record in records has a flag that is not 0 or 1" in captured.out
 
 
-def test_status_names_the_record_with_a_missing_flag(store_pair: tuple[Path, Path]) -> None:
+def test_status_reports_missing_flag_in_band(store_pair: tuple[Path, Path]) -> None:
     primary, span = store_pair
     conn = sqlite3.connect(primary)
     conn.execute("CREATE TABLE records (record_id INTEGER PRIMARY KEY, sensitive INTEGER)")
@@ -359,8 +427,10 @@ def test_status_names_the_record_with_a_missing_flag(store_pair: tuple[Path, Pat
     conn.commit()
     conn.close()
 
-    with pytest.raises(RedactionDriftError, match="a record in records has a flag"):
-        sqlite.status(primary, span)
+    report = sqlite.status(primary, span)
+
+    assert report["layers_in_sync"] is False
+    assert "a record in records has a flag" in report["refusal"]
 
 
 def test_attached_guard_reused_attachment_mismatch_refuses(
@@ -372,7 +442,9 @@ def test_attached_guard_reused_attachment_mismatch_refuses(
     create_mirror_table(span, span_ids=[])
 
     other_db = tmp_path / "other.db"
-    sqlite3.connect(other_db).execute("CREATE TABLE placeholder (x INTEGER)").connection.commit()
+    with closing(sqlite3.connect(other_db)) as setup:
+        setup.execute("CREATE TABLE placeholder (x INTEGER)")
+        setup.commit()
 
     with closing(sqlite.open_readonly(primary)) as conn:
         conn.execute(
@@ -402,12 +474,35 @@ def test_attached_guard_reused_attachment_same_file_serves(
         )
         with sqlite.attached_guard(conn, span) as guard:
             predicate = guard.predicate("r")
-            rows = conn.execute(
-                f"SELECT r.record_id FROM records r WHERE {predicate.sql} ORDER BY r.record_id",
-                predicate.params,
-            ).fetchall()
+            rows = predicate.fetchall(
+                "SELECT r.record_id FROM {primary} r WHERE {predicate} ORDER BY r.record_id"
+            )
         conn.execute(f"DETACH DATABASE {SQLITE.quote_identifier(sqlite.DEFAULT_ATTACH_NAME)}")
     assert [row[0] for row in rows] == [ids[0], ids[2]]
+
+
+def test_attached_guard_reuses_case_variant_attachment_name(
+    store_pair: tuple[Path, Path],
+) -> None:
+    primary, span = store_pair
+    ids = build_primary_db(primary, [0, 0, 0])
+    create_span_member_table(span, [ids[2]])
+    create_mirror_table(span, span_ids=[ids[2]])
+    attached_name = sqlite.DEFAULT_ATTACH_NAME.upper()
+
+    with closing(sqlite.open_readonly(primary)) as conn:
+        conn.execute(
+            f"ATTACH DATABASE ? AS {SQLITE.quote_identifier(attached_name)}",
+            (f"{span.resolve().as_uri()}?mode=ro",),
+        )
+        with sqlite.attached_guard(conn, span) as guard:
+            predicate = guard.predicate("r")
+            rows = predicate.fetchall(
+                "SELECT r.record_id FROM {primary} r WHERE {predicate} ORDER BY r.record_id"
+            )
+        conn.execute(f"DETACH DATABASE {SQLITE.quote_identifier(attached_name)}")
+
+    assert [row[0] for row in rows] == ids[:2]
 
 
 def test_remove_impostor_attach_file_noops_on_missing_path(tmp_path: Path) -> None:
@@ -528,7 +623,11 @@ def test_write_span_layer_drops_stale_version_group_table(tmp_path: Path) -> Non
     conn.commit()
     conn.close()
 
-    layers = DerivedLayers(flagged_ids=frozenset(), sessions=(Session((5, 6, 7), "end_of_data"),))
+    layers = DerivedLayers(
+        flagged_ids=frozenset(),
+        sessions=(Session((5, 6, 7), "end_of_data"),),
+        source_record_ids=frozenset({5, 6, 7}),
+    )
     sqlite.write_span_layer(span, layers)
 
     with closing(sqlite3.connect(span)) as conn:
@@ -536,3 +635,150 @@ def test_write_span_layer_drops_stale_version_group_table(tmp_path: Path) -> Non
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'spans'"
         ).fetchall()
     assert rows == []
+
+
+def test_write_span_layer_refuses_case_colliding_tables_without_changes(
+    tmp_path: Path,
+) -> None:
+    span = tmp_path / "span.db"
+    with closing(sqlite3.connect(span)) as conn:
+        conn.execute(
+            "CREATE TABLE span_members ("
+            "span_id INTEGER NOT NULL, record_id INTEGER NOT NULL, position INTEGER NOT NULL)"
+        )
+        conn.execute("INSERT INTO span_members VALUES (1, 5, 1)")
+        conn.commit()
+    layers = DerivedLayers(
+        flagged_ids=frozenset(),
+        sessions=(Session((5,), "end_of_data"),),
+        source_record_ids=frozenset({5}),
+    )
+    mapping = SchemaMapping(mirror_table="SPAN_MEMBERS")
+
+    with pytest.raises(RedactionDriftError, match="tables must differ"):
+        sqlite.write_span_layer(span, layers, mapping=mapping)
+
+    with closing(sqlite3.connect(span)) as conn:
+        rows = conn.execute("SELECT span_id, record_id, position FROM span_members").fetchall()
+    assert rows == [(1, 5, 1)]
+
+
+def test_span_tables_created_with_other_casing_still_hide(store_pair: tuple[Path, Path]) -> None:
+    """SQLite resolves identifiers case-insensitively, so detection must too.
+
+    An externally written span store may spell the tables SPAN_MEMBERS or
+    Sensitive_Records; the queries reach them either way, and introspection
+    that misses them would silently drop the whole span exclusion.
+    """
+
+    primary, span = store_pair
+    ids = build_primary_db(primary, [0, 0, 0])
+    conn = sqlite3.connect(span)
+    conn.execute(
+        "CREATE TABLE SPAN_MEMBERS ("
+        "SPAN_ID INTEGER NOT NULL,"
+        "RECORD_ID INTEGER NOT NULL,"
+        "POSITION INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT INTO SPAN_MEMBERS VALUES (1, ?, 1)", (ids[1],))
+    conn.execute(
+        "CREATE TABLE SENSITIVE_RECORDS ("
+        "RECORD_ID INTEGER NOT NULL,"
+        "COPY_REASON TEXT NOT NULL,"
+        "SOURCE_FLAG INTEGER NOT NULL DEFAULT 1)"
+    )
+    conn.execute("INSERT INTO SENSITIVE_RECORDS VALUES (?, 'span', 1)", (ids[1],))
+    conn.commit()
+    conn.close()
+    create_mirror_table(span)
+
+    with closing(sqlite.open_readonly(primary)) as conn:
+        with sqlite.attached_guard(conn, span) as guard:
+            assert guard.span_sources
+            predicate = guard.predicate("r")
+            served = predicate.fetchall(
+                "SELECT r.record_id FROM {primary} r WHERE {predicate} ORDER BY r.record_id"
+            )
+    assert [row[0] for row in served] == [ids[0], ids[2]]
+
+
+def test_write_flags_refuses_when_duplicate_and_missing_ids_cancel_out(tmp_path: Path) -> None:
+    """rowcount arithmetic alone lets a duplicated id mask a missing one."""
+
+    primary = tmp_path / "primary.db"
+    conn = sqlite3.connect(primary)
+    conn.execute("CREATE TABLE records (record_id INTEGER, sensitive INTEGER NOT NULL DEFAULT 0)")
+    conn.executemany("INSERT INTO records (record_id) VALUES (?)", [(1,), (1,), (3,)])
+    conn.commit()
+    conn.close()
+
+    # id 1 matches two rows and id 2 matches none, so the total matched-row
+    # count equals the id count; the write must still refuse.
+    with pytest.raises(RedactionDriftError, match="not unique"):
+        sqlite.write_flags(primary, [1, 2])
+
+    with closing(sqlite3.connect(primary)) as conn:
+        flags = [row[0] for row in conn.execute("SELECT sensitive FROM records")]
+    assert flags == [0, 0, 0]
+
+
+def test_write_flags_refuses_case_colliding_columns_without_changes(tmp_path: Path) -> None:
+    primary = tmp_path / "primary.db"
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute(
+            "CREATE TABLE records ("
+            "record_id INTEGER PRIMARY KEY, sensitive INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.executemany(
+            "INSERT INTO records (record_id, sensitive) VALUES (?, ?)",
+            [(1, 1), (2, 0)],
+        )
+        conn.commit()
+    mapping = SchemaMapping(flag_column="RECORD_ID")
+
+    with pytest.raises(RedactionDriftError, match="record_id_column"):
+        sqlite.write_flags(primary, [], mapping=mapping)
+
+    with closing(sqlite3.connect(primary)) as conn:
+        rows = conn.execute(
+            "SELECT record_id, sensitive FROM records ORDER BY record_id"
+        ).fetchall()
+    assert rows == [(1, 1), (2, 0)]
+
+
+def test_write_flags_validates_ids_when_the_flag_set_is_empty(tmp_path: Path) -> None:
+    primary = tmp_path / "primary.db"
+    conn = sqlite3.connect(primary)
+    conn.execute("CREATE TABLE records (record_id TEXT, sensitive INTEGER NOT NULL)")
+    conn.executemany("INSERT INTO records VALUES (?, 1)", [("1",), ("01",)])
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(RedactionDriftError, match="not unique after integer conversion"):
+        sqlite.write_flags(primary, [])
+
+    with closing(sqlite3.connect(primary)) as conn:
+        assert [row[0] for row in conn.execute("SELECT sensitive FROM records")] == [1, 1]
+
+
+def test_writers_refuse_a_connection_with_an_open_transaction(tmp_path: Path) -> None:
+    primary = tmp_path / "primary.db"
+    build_primary_db(primary, [0, 0])
+    layers = DerivedLayers(
+        flagged_ids=frozenset({1}),
+        sessions=(),
+        source_record_ids=frozenset({1, 2}),
+    )
+
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO records (sender, sent_at, body) VALUES ('a', 't', 'pending')")
+        with pytest.raises(RedactionDriftError, match="no active transaction"):
+            sqlite.write_flags(conn, layers)
+        # The caller's uncommitted work was neither committed nor rolled back.
+        assert conn.in_transaction
+        conn.rollback()
+
+    with closing(sqlite3.connect(primary)) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
+    assert count == 2

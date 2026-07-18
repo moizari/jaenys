@@ -14,10 +14,10 @@ of three states: ``VISIBLE``, ``BLUR`` (standalone flagged), or ``HIDDEN``
 
 Backends:
 
-* :mod:`jaenys.sql` -- SQL engines over PEP 249 connections
-  (SQLite reference; PostgreSQL, MySQL, SQL Server, Oracle, ANSI fallback).
+* :mod:`jaenys.sql` -- SQL rendering over PEP 249 connections, with guarded
+  snapshots for explicitly supported engines (SQLite is the reference).
 * :mod:`jaenys.adapters` -- non-SQL stores through a small
-  4-method protocol (in-memory reference; MongoDB, Redis, DynamoDB,
+  coherent-verification protocol (in-memory reference; MongoDB, Redis, DynamoDB,
   Couchbase, Firestore).
 
 Producing the two layers is the caller's pipeline step, but
@@ -29,6 +29,7 @@ with your own vocabulary.
 from .core import (
     BLUR,
     HIDDEN,
+    LayerReceipt,
     VISIBLE,
     SchemaMapping,
     Guard,
@@ -38,28 +39,33 @@ from .core import (
     assert_adapter_current,
     classify,
     filter_visible_rows,
+    refusal_details,
     load_guard_from_adapter,
     span_member_digest,
+    span_version_member_digest,
     verify_drift_witness,
     verify_guard_current,
     verify_layer_sync,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 __all__ = [
     "VISIBLE",
     "BLUR",
     "HIDDEN",
+    "LayerReceipt",
     "SchemaMapping",
     "Guard",
     "RedactionDriftError",
     "classify",
     "annotate_rows",
     "filter_visible_rows",
+    "refusal_details",
     "verify_layer_sync",
     "verify_drift_witness",
     "span_member_digest",
+    "span_version_member_digest",
     "verify_guard_current",
     "load_guard_from_adapter",
     "assert_adapter_current",

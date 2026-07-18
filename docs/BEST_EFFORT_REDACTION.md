@@ -2,7 +2,7 @@
 
 Redaction drift and how to guard a pipeline against it.
 
-This post describes the Jaenys 0.1.0 design. The README defines
+This post describes the Jaenys design. The README defines
 **redaction drift** here:
 https://github.com/moizari/jaenys#what-is-redaction-drift.
 
@@ -57,9 +57,11 @@ serve only after:
 
 The **drift witness** closes a quieter hole. If there are zero flagged records,
 the flag mirror alone cannot prove that a span store was not deleted, emptied,
-or swapped. The SQL writers can record a count and digest of the derived span
-members in the primary store. SQL guards verify that receipt before serving, so
-a lost span store refuses even when no record is currently flagged.
+or swapped. SQL writers record a count and digest of the derived span members
+in the primary store. Adapter writers keep the same receipt outside the span
+collection or keyspace. Adapter readers also prove that the live flags, span
+members, mirror, and receipt came from one ready publish generation. A lost or
+partly replaced span layer therefore refuses even when no record is flagged.
 
 ## Why spans matter
 
@@ -72,7 +74,7 @@ the stretch. The engine resolves each record to one of three states:
 | State | Condition | Serve behavior |
 |---|---|---|
 | `VISIBLE` | not flagged, not in a span | serve normally |
-| `BLUR` | flagged, outside every span | serve with a blur mark |
+| `BLUR` | flagged, outside every span | deliver only through a caller-provided redacted view |
 | `HIDDEN` | inside a span | do not serve |
 
 The span wins. A flagged row inside a span is still `HIDDEN`. A neutral row
@@ -81,7 +83,7 @@ context.
 
 ## The demo
 
-Jaenys 0.1.0 ships runnable examples. The shortest failure demo is:
+Jaenys ships runnable examples. The shortest failure demo is:
 
 ```bash
 python examples/demo_sql_guard.py

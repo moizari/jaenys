@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runnable, stdlib-only walkthrough of the populate-the-template derivation.
 
-The other two demos start from records that are already flagged and already
+The other three demos start from records that are already flagged and already
 grouped into spans. This one shows how those layers get made: populate the
 two templates in ``jaenys.derivation`` with YOUR vocabulary and let
 the toolkit do the mechanics.
@@ -13,9 +13,8 @@ the toolkit do the mechanics.
      close a sensitive stretch plus an inactivity timeout. Every row
      between open and close rides along -- even rows that look harmless on
      their own -- and each session records why it ended.
-  3. WRITE  -- write_flags() puts the flag layer on the primary store;
-     write_span_layer() rebuilds the span store: members + the flag-mirror
-     snapshot the engine verifies freshness against.
+  3. WRITE  -- rebuild_layers() stages and publishes the primary flags,
+     span members, flag mirror, and drift witness as one paired rebuild.
   4. Serving is then exactly demo_sql_guard.py -- and when a new record
      gets flagged, the engine refuses until the derivation re-runs.
 
@@ -33,7 +32,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from jaenys import annotate_rows, RedactionDriftError
+from jaenys import RedactionDriftError
 from jaenys.derivation import CueSessionDeriver, DerivedLayers, KeywordDetector
 from jaenys.derivation import derive_layers
 from jaenys.sql import sqlite
@@ -85,12 +84,12 @@ def build_primary_db(path: Path) -> None:
 
 
 def run_derivation(primary_path: Path, span_path: Path) -> DerivedLayers:
-    """The whole caller-owned pipeline step, now three calls long."""
+    """Run the caller-owned derivation and paired publish step."""
 
     with closing(sqlite3.connect(primary_path)) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT record_id, sent_at, body FROM records ORDER BY sent_at, record_id"
+            "SELECT record_id, sent_at, body, sensitive FROM records ORDER BY sent_at, record_id"
         ).fetchall()
     layers = derive_layers(
         rows,
@@ -99,29 +98,30 @@ def run_derivation(primary_path: Path, span_path: Path) -> DerivedLayers:
         id_key="record_id",
         text_key="body",
         at_key="sent_at",
+        flag_key="sensitive",
     )
-    sqlite.write_flags(primary_path, layers)  # flags + drift witness
-    sqlite.write_span_layer(span_path, layers)
+    sqlite.rebuild_layers(primary_path, span_path, layers)
     return layers
 
 
-def serve_three_states(primary_path: Path, span_path: Path, member_ids: frozenset[int]) -> None:
+def serve_three_states(primary_path: Path, span_path: Path) -> None:
     """Serve through the guard, exactly as in demo_sql_guard.py."""
 
     with closing(sqlite.open_readonly(primary_path)) as conn:
+        conn.row_factory = sqlite3.Row
         all_ids = [row[0] for row in conn.execute("SELECT record_id FROM records ORDER BY 1")]
-        with sqlite.attached_guard(conn, span_path) as guard:
+        with sqlite.guarded_read(conn, span_path) as guard:
             predicate = guard.predicate("r", include_blur=True)
-            cursor = conn.execute(
-                f"SELECT r.* FROM records r WHERE {predicate.sql} ORDER BY r.record_id",
-                predicate.params,
+            rows = predicate.fetchall(
+                "SELECT r.* FROM {primary} r WHERE {predicate} ORDER BY r.record_id"
             )
-            cursor.row_factory = sqlite3.Row
-            deliverable_rows = [dict(row) for row in cursor.fetchall()]
-
-    annotated = annotate_rows(
-        deliverable_rows, span_member_ids=member_ids, id_key="record_id", flag_key="sensitive"
-    )
+            annotated = []
+            for result in rows:
+                row = dict(result)
+                row["blurred"] = bool(row["sensitive"])
+                if row["blurred"]:
+                    row["body"] = "[redacted]"
+                annotated.append(row)
     served = {row["record_id"]: row for row in annotated}
     for record_id in all_ids:
         row = served.get(record_id)
@@ -155,7 +155,7 @@ def main() -> None:
         print("  Flags written to the primary store; span store rebuilt with the mirror.\n")
 
         print("=== Step 3: serve the three-state result ===")
-        serve_three_states(primary_path, span_path, layers.span_member_ids)
+        serve_three_states(primary_path, span_path)
 
         print("=== Step 4: a new message arrives; only the flag layer is updated ===")
         conn = sqlite3.connect(primary_path)
@@ -174,14 +174,14 @@ def main() -> None:
         print("=== Step 5: the engine refuses to serve stale isolation ===")
         try:
             with closing(sqlite.open_readonly(primary_path)) as conn:
-                with sqlite.attached_guard(conn, span_path):
+                with sqlite.guarded_read(conn, span_path):
                     print("  (should not reach here)")
         except RedactionDriftError as exc:
             print(f"  RedactionDriftError raised, as expected:\n  -> {exc}\n")
 
         print("=== Step 6: re-run the derivation and serve again ===")
         layers = run_derivation(primary_path, span_path)
-        serve_three_states(primary_path, span_path, layers.span_member_ids)
+        serve_three_states(primary_path, span_path)
 
 
 if __name__ == "__main__":

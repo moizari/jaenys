@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from jaenys import SchemaMapping
 from jaenys.cli import main as cli_main
 from jaenys.sql import sqlite
 from tests.conftest import build_primary_db, create_mirror_table, create_span_member_table
@@ -75,15 +77,30 @@ def test_status_is_read_only(store_pair: tuple[Path, Path]) -> None:
 def test_status_reports_drift_without_raising(store_pair: tuple[Path, Path]) -> None:
     primary, span = store_pair
     ids = _build_pair(primary, span)
-    conn = sqlite3.connect(primary)
-    conn.execute("UPDATE records SET sensitive = 1 WHERE record_id = ?", (ids[0],))
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("UPDATE records SET sensitive = 1 WHERE record_id = ?", (ids[0],))
+        conn.commit()
 
     report = sqlite.status(primary, span)
 
     assert report["layers_in_sync"] is False
     assert "rebuild the span derivation layer" in report["refusal"]
+
+
+def test_status_reports_corrupt_flag_without_record_content(
+    store_pair: tuple[Path, Path],
+) -> None:
+    primary, span = store_pair
+    ids = _build_pair(primary, span)
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("UPDATE records SET sensitive = 2 WHERE record_id = ?", (ids[0],))
+        conn.commit()
+
+    report = sqlite.status(primary, span)
+
+    assert report["layers_in_sync"] is False
+    assert report["refusal_code"] == "primary_flags_malformed"
+    assert "synthetic ticket line" not in json.dumps(report)
 
 
 def test_status_missing_primary(store_pair: tuple[Path, Path]) -> None:
@@ -106,8 +123,8 @@ def test_status_not_ready_span_store(store_pair: tuple[Path, Path]) -> None:
 
     assert report["span_db"]["ready"] is False
     assert report["guard"]["span_layer_ready"] is False
-    # Nothing is flagged, so the flag-filter-only guard is still in sync.
-    assert report["layers_in_sync"] is True
+    assert report["layers_in_sync"] is False
+    assert report["refusal_code"] == "span_layer_unavailable"
 
 
 def test_cli_prints_json_report(
@@ -145,10 +162,9 @@ def test_cli_out_of_sync_layers_exit_nonzero(
 ) -> None:
     primary, span = store_pair
     ids = _build_pair(primary, span)
-    conn = sqlite3.connect(primary)
-    conn.execute("UPDATE records SET sensitive = 1 WHERE record_id = ?", (ids[0],))
-    conn.commit()
-    conn.close()
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute("UPDATE records SET sensitive = 1 WHERE record_id = ?", (ids[0],))
+        conn.commit()
 
     exit_code = cli_main(["--primary-db", str(primary), "--span-db", str(span)])
 
@@ -204,3 +220,65 @@ def test_cli_unsafe_mapping_identifier_fails(
 
     assert exit_code == 1
     assert "unsafe" in capsys.readouterr().err
+
+
+def test_status_reports_an_unloadable_span_store_in_its_output(
+    store_pair: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    primary, span = store_pair
+    ids = build_primary_db(primary, [0, 0, 0])
+    create_span_member_table(span, [ids[1]])
+    with closing(sqlite3.connect(span)) as conn:
+        # A mirror without its source flag column cannot prove freshness.
+        conn.execute(
+            "CREATE TABLE sensitive_records (record_id INTEGER NOT NULL, copy_reason TEXT NOT NULL)"
+        )
+        conn.commit()
+
+    report = sqlite.status(primary, span)
+
+    assert report["layers_in_sync"] is False
+    assert report["refusal_code"] == "redaction_drift"
+    assert "flagged-record mirror" in report["refusal"]
+    assert report["guard"] is None
+    assert report["span_db"]["exists"] is True
+
+    exit_code = cli_main(["status", "--primary-db", str(primary), "--span-db", str(span)])
+    printed = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert printed["layers_in_sync"] is False
+
+
+def test_status_reports_a_missing_flag_column_with_null_counts(
+    store_pair: tuple[Path, Path],
+) -> None:
+    primary, span = store_pair
+    _build_pair(primary, span)
+
+    report = sqlite.status(primary, span, mapping=SchemaMapping(flag_column="is_sensitive"))
+
+    assert report["layers_in_sync"] is False
+    assert report["refusal_code"] == "primary_schema_missing"
+    assert "is_sensitive" in report["refusal"]
+    assert report["primary_db"]["records"] is None
+    assert report["guard"]["visible_normal_records"] is None
+
+
+@pytest.mark.parametrize("storage", ["VIRTUAL", "STORED"])
+def test_status_accepts_a_generated_flag_column(tmp_path: Path, storage: str) -> None:
+    primary = tmp_path / "primary.db"
+    span = tmp_path / "span.db"
+    with closing(sqlite3.connect(primary)) as conn:
+        conn.execute(
+            "CREATE TABLE records (record_id INTEGER PRIMARY KEY, label TEXT NOT NULL, "
+            f"sensitive INTEGER GENERATED ALWAYS AS (label = 'private') {storage})"
+        )
+        conn.executemany("INSERT INTO records (label) VALUES (?)", [("open",), ("private",)])
+        conn.commit()
+    span.touch()
+
+    report = sqlite.status(primary, span)
+
+    assert report["primary_db"]["records"] == 2
+    assert report["primary_db"]["flagged"] == 1
+    assert report["refusal_code"] != "primary_schema_missing"

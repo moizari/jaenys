@@ -32,17 +32,19 @@ inferred from a bare stream. The derivation pipeline is the sole writer of a
 readiness marker document with id ``"_span_meta"`` inside the span-members
 collection:
 
-* the span layer is considered **derived** exactly when
-  ``span_member_table.document("_span_meta").get().exists`` is true;
-* the mirror is considered **available** exactly when the mirror
-  collection's own marker document, ``mirror_table.document("_span_meta")``,
-  exists (the mirror collection is independent of the span-members
-  collection and may be absent even when spans are derived, matching the
-  "legacy span-only" shape modeled elsewhere in this library).
+* span and mirror marker documents carry ``state="ready"`` and the same
+  integer ``generation``;
+* the primary ``mapping.meta_table`` collection has an independent marker
+  with the same state and generation plus ``member_count`` and
+  ``member_digest``.
 
-The marker document is skipped when collecting ids (it carries none of the
-expected id fields, and is additionally excluded by document id as a
-belt-and-suspenders check).
+Writers mark the primary receipt as building before changing record ids,
+flags, or derived documents. The primary document mutation and generation
+update must be atomic. Verification reads all three markers before and after
+streaming the collections and refuses if the generation changes.
+
+Derived-layer marker documents are skipped when collecting ids. A primary
+record whose document id happens to be ``"_span_meta"`` is still read.
 
 Read costs
 ----------
@@ -54,26 +56,29 @@ which this module deliberately never does.  Each ``flagged_ids()`` /
 ``span_member_ids()`` / ``mirror_flagged_ids()`` / ``counts()`` call
 therefore re-reads its full collection, and freshness verification calls
 several of them.  Budget verification frequency accordingly on large
-collections, or front the reads with a caller-side cache that is invalidated
-on derivation runs.
+collections. Do not cache verification reads. A cache can hide a live flag
+change and make stale layers appear current.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from ..core import SchemaMapping, RedactionDriftError, coerce_flag, coerce_record_id
-from .protocol import _fail_closed, _reject_unsafe_document_name, _validate_mapped_names
+from ..core import LayerReceipt, SchemaMapping, RedactionDriftError, coerce_flag, coerce_record_id
+from .protocol import (
+    _canonical_id_collection,
+    _fail_closed,
+    _ready_generation,
+    _receipt_from_meta,
+    _require_document,
+    _validate_adapter_configuration,
+    _validate_document_field_groups,
+    _validate_mapped_names,
+)
 
 __all__ = ["FirestoreAdapter"]
 
 _META_DOC_ID = "_span_meta"
-
-
-def _reject_unsafe_firestore_name(name: str, *, kind: str) -> None:
-    """Dots are field-path separators in Firestore; ``$`` is reserved."""
-
-    _reject_unsafe_document_name(name, kind=kind, store="Firestore")
 
 
 class FirestoreAdapter:
@@ -86,32 +91,68 @@ class FirestoreAdapter:
         mapping: SchemaMapping = SchemaMapping(),
         name: str = "firestore",
     ) -> None:
+        mapping, name = _validate_adapter_configuration(
+            mapping,
+            name,
+            store="Firestore",
+        )
         self._client = client
         self.mapping = mapping
         self.name = name
         _validate_mapped_names(mapping, store="Firestore")
+        _validate_document_field_groups(mapping, store="Firestore")
+        collections = [
+            mapping.record_table,
+            mapping.span_member_table,
+            mapping.mirror_table,
+        ]
+        if mapping.meta_table is not None:
+            collections.append(mapping.meta_table)
+        if len(set(collections)) != len(collections):
+            raise RedactionDriftError(
+                "firestore record, span, mirror, and receipt collections must be distinct."
+            )
 
     # -- internals ---------------------------------------------------------------
 
     def _collection(self, name: str) -> Any:
-        return self._client.collection(name)
+        with _fail_closed(self.name):
+            return self._client.collection(name)
 
-    def _stream_docs(self, collection: Any) -> list[dict]:
+    def _stream_docs(self, collection: Any, *, skip_meta: bool = False) -> list[dict]:
         with _fail_closed(self.name):
             snapshots = list(collection.stream())
-        docs: list[dict] = []
-        for snapshot in snapshots:
-            if getattr(snapshot, "id", None) == _META_DOC_ID:
-                continue
-            data = snapshot.to_dict()
-            if data is not None:
-                docs.append(data)
+            docs: list[dict] = []
+            for snapshot in snapshots:
+                if skip_meta and getattr(snapshot, "id", None) == _META_DOC_ID:
+                    continue
+                data = snapshot.to_dict()
+                if data is None:
+                    raise RedactionDriftError(
+                        f"{self.name} store returned an empty document snapshot; "
+                        "refusing normal output."
+                    )
+                docs.append(
+                    _require_document(data, origin=self.name, collection="Firestore collection")
+                )
         return docs
 
-    def _marker_exists(self, collection: Any) -> bool:
+    def _marker_data(self, collection: Any) -> dict[str, Any] | None:
         with _fail_closed(self.name):
             snapshot = collection.document(_META_DOC_ID).get()
-            return bool(snapshot.exists)
+            if not bool(snapshot.exists):
+                return None
+            data = snapshot.to_dict()
+            if data is None:
+                raise RedactionDriftError(
+                    f"{self.name} marker has no document body; refusing normal output."
+                )
+            return _require_document(data, origin=self.name, collection="Firestore marker")
+
+    def _receipt_meta(self) -> dict[str, Any] | None:
+        if self.mapping.meta_table is None:
+            return None
+        return self._marker_data(self._collection(self.mapping.meta_table))
 
     def _required(self, doc: dict[str, Any], key: str, *, collection: str) -> Any:
         if key not in doc:
@@ -148,16 +189,19 @@ class FirestoreAdapter:
 
     def span_member_ids(self) -> frozenset[int] | None:
         span_collection = self._collection(self.mapping.span_member_table)
-        if not self._marker_exists(span_collection):
+        marker = self._marker_data(span_collection)
+        if marker is None:
             return None
-        docs = self._stream_docs(span_collection)
+        _ready_generation(marker, origin=self.name, location="span marker")
+        docs = self._stream_docs(span_collection, skip_meta=True)
         id_field = self.mapping.span_member_id_column
-        return frozenset(
-            coerce_record_id(
-                self._required(doc, id_field, collection=self.mapping.span_member_table),
-                origin=self.name,
-            )
-            for doc in docs
+        return _canonical_id_collection(
+            [
+                self._required(doc, id_field, collection=self.mapping.span_member_table)
+                for doc in docs
+            ],
+            origin=self.name,
+            location=self.mapping.span_member_table,
         )
 
     def flagged_ids(self) -> frozenset[int]:
@@ -165,29 +209,139 @@ class FirestoreAdapter:
 
     def mirror_flagged_ids(self) -> frozenset[int] | None:
         mirror_collection = self._collection(self.mapping.mirror_table)
-        if not self._marker_exists(mirror_collection):
+        marker = self._marker_data(mirror_collection)
+        if marker is None:
             return None
-        docs = self._stream_docs(mirror_collection)
+        _ready_generation(marker, origin=self.name, location="mirror marker")
+        docs = self._stream_docs(mirror_collection, skip_meta=True)
         id_field = self.mapping.mirror_id_column
         reason_field = self.mapping.mirror_reason_column
         flag_field = self.mapping.mirror_flag_column
-        return frozenset(
-            coerce_record_id(
+        flagged: set[int] = set()
+        for doc in docs:
+            record_id = coerce_record_id(
                 self._required(doc, id_field, collection=self.mapping.mirror_table),
                 origin=self.name,
             )
-            for doc in docs
-            if self._required(doc, reason_field, collection=self.mapping.mirror_table)
-            == self.mapping.reason_flagged
-            and coerce_flag(
+            reason = self._required(doc, reason_field, collection=self.mapping.mirror_table)
+            flag = coerce_flag(
                 self._required(doc, flag_field, collection=self.mapping.mirror_table),
                 origin=self.name,
             )
-            == 1
-        )
+            if reason == self.mapping.reason_flagged:
+                if flag != 1:
+                    raise RedactionDriftError(
+                        f"{self.name} flagged mirror row has a source flag other than 1; "
+                        "refusing normal output."
+                    )
+                if record_id in flagged:
+                    raise RedactionDriftError(
+                        f"{self.name} flagged mirror contains duplicate record ids after "
+                        "integer conversion; refusing normal output."
+                    )
+                flagged.add(record_id)
+        return frozenset(flagged)
+
+    def span_receipt(self) -> LayerReceipt | None:
+        meta = self._receipt_meta()
+        if meta is None:
+            return None
+        return _receipt_from_meta(meta, origin=self.name, location="receipt marker")
 
     def counts(self) -> dict[str, int]:
         rows = self._record_flags()
         total = len(rows)
         flagged = sum(1 for _record_id, flag in rows if flag == 1)
         return {"records": total, "flagged": flagged}
+
+    def verification_state(self) -> dict[str, object]:
+        """Read one ready generation and check it again after streaming."""
+
+        span_collection = self._collection(self.mapping.span_member_table)
+        mirror_collection = self._collection(self.mapping.mirror_table)
+        span_meta_before = self._marker_data(span_collection)
+        receipt_meta_before = self._receipt_meta()
+        receipt = (
+            _receipt_from_meta(receipt_meta_before, origin=self.name, location="receipt marker")
+            if receipt_meta_before is not None
+            else None
+        )
+        if receipt_meta_before is None:
+            raise RedactionDriftError(
+                f"{self.name} receipt marker is unavailable; refusing normal output."
+            )
+        receipt_generation = _ready_generation(
+            receipt_meta_before, origin=self.name, location="receipt marker"
+        )
+        rows = self._record_flags()
+        flagged = frozenset(record_id for record_id, flag in rows if flag == 1)
+        counts = {"records": len(rows), "flagged": len(flagged)}
+        if span_meta_before is None:
+            receipt_meta_after = self._receipt_meta()
+            if (
+                receipt_meta_after is None
+                or _ready_generation(
+                    receipt_meta_after, origin=self.name, location="receipt marker"
+                )
+                != receipt_generation
+                or _receipt_from_meta(
+                    receipt_meta_after, origin=self.name, location="receipt marker"
+                )
+                != receipt
+            ):
+                raise RedactionDriftError(
+                    f"{self.name} receipt generation changed during verification; "
+                    "refusing normal output."
+                )
+            return {
+                "record_ids": frozenset(record_id for record_id, _flag in rows),
+                "span_member_ids": None,
+                "mirror_flagged_ids": None,
+                "flagged_ids": flagged,
+                "span_receipt": receipt,
+                "counts": counts,
+            }
+        mirror_meta_before = self._marker_data(mirror_collection)
+        if mirror_meta_before is None:
+            raise RedactionDriftError(
+                f"{self.name} mirror layer is unavailable; refusing normal output."
+            )
+        generation = _ready_generation(span_meta_before, origin=self.name, location="span marker")
+        if (
+            _ready_generation(mirror_meta_before, origin=self.name, location="mirror marker")
+            != generation
+            or _ready_generation(receipt_meta_before, origin=self.name, location="receipt marker")
+            != generation
+        ):
+            raise RedactionDriftError(
+                f"{self.name} layer generations do not match; refusing normal output."
+            )
+        members = self.span_member_ids()
+        mirror = self.mirror_flagged_ids()
+        span_meta_after = self._marker_data(span_collection)
+        mirror_meta_after = self._marker_data(mirror_collection)
+        receipt_meta_after = self._receipt_meta()
+        if (
+            span_meta_after is None
+            or mirror_meta_after is None
+            or receipt_meta_after is None
+            or _ready_generation(span_meta_after, origin=self.name, location="span marker")
+            != generation
+            or _ready_generation(mirror_meta_after, origin=self.name, location="mirror marker")
+            != generation
+            or _ready_generation(receipt_meta_after, origin=self.name, location="receipt marker")
+            != generation
+            or _receipt_from_meta(receipt_meta_after, origin=self.name, location="receipt marker")
+            != receipt
+        ):
+            raise RedactionDriftError(
+                f"{self.name} layer generation changed during verification; refusing normal output."
+            )
+        return {
+            "record_ids": frozenset(record_id for record_id, _flag in rows),
+            "span_member_ids": members,
+            "mirror_flagged_ids": mirror,
+            "flagged_ids": flagged,
+            "span_receipt": receipt,
+            "counts": counts,
+        }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runnable, stdlib-only walkthrough of the non-SQL adapter path.
 
-Same story as demo_sql_guard.py, but through the small 4-method
+Same story as demo_sql_guard.py, but through the small coherent-verification
 StoreAdapter protocol instead of SQL: no database drivers, no SQL at all.
 This is the path for document/KV stores (MongoDB, Redis, DynamoDB,
 Couchbase, Firestore, ...) that implement the same protocol.
@@ -11,7 +11,7 @@ Run with: python examples/demo_store_adapter.py
 
 from __future__ import annotations
 
-from jaenys import RedactionDriftError, annotate_rows
+from jaenys import RedactionDriftError
 from jaenys.adapters import InMemoryAdapter
 from jaenys.core import adapter_status, assert_adapter_current, load_guard_from_adapter
 
@@ -51,13 +51,12 @@ def main() -> None:
         {"record_id": record_id, "sensitive": flag, "body": bodies[record_id]}
         for record_id, flag in records.items()
     ]
-    annotated = annotate_rows(
-        rows, span_member_ids=guard.span_member_ids, id_key="record_id", flag_key="sensitive"
-    )
+    annotated = guard.annotate_rows(rows, id_key="record_id", flag_key="sensitive")
     served_ids = {row["record_id"] for row in annotated}
     for row in annotated:
         state = "BLUR" if row["blurred"] else "VISIBLE"
-        print(f"  [{state:7}] id={row['record_id']:>2}  {row['body']!r}")
+        body = "[redacted]" if row["blurred"] else row["body"]
+        print(f"  [{state:7}] id={row['record_id']:>2}  {body!r}")
     for hidden_id in sorted(set(records) - served_ids):
         print(f"  [HIDDEN ] id={hidden_id:>2}  (in-span; not served)")
     print()

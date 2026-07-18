@@ -24,8 +24,8 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from jaenys import RedactionDriftError, annotate_rows
-from jaenys.derivation import DerivedLayers, Session
+from jaenys import RedactionDriftError
+from jaenys.derivation import DerivationSourceSnapshot, DerivedLayers, Session
 from jaenys.sql import sqlite
 
 
@@ -78,20 +78,26 @@ def derive_span_layer(span_path: Path, primary_path: Path, span_ids: list[int]) 
     """
 
     primary_conn = sqlite3.connect(primary_path)
-    flagged_ids = [
-        row[0]
-        for row in primary_conn.execute(
-            "SELECT record_id FROM records WHERE sensitive = 1"
-        ).fetchall()
-    ]
+    primary_conn.row_factory = sqlite3.Row
+    source_rows = primary_conn.execute(
+        "SELECT record_id, body, sensitive FROM records ORDER BY record_id"
+    ).fetchall()
+    flagged_ids = [row["record_id"] for row in source_rows if row["sensitive"] == 1]
+    source_snapshot = DerivationSourceSnapshot.from_rows(
+        source_rows,
+        id_key="record_id",
+        text_key="body",
+        flag_key="sensitive",
+    )
     primary_conn.close()
 
     layers = DerivedLayers(
         flagged_ids=frozenset(flagged_ids),
         sessions=(Session(tuple(span_ids), "demo_span"),),
+        source_record_ids=frozenset(source_snapshot.record_ids),
+        source_snapshot=source_snapshot,
     )
-    sqlite.write_flags(primary_path, layers)
-    sqlite.write_span_layer(span_path, layers)
+    sqlite.rebuild_layers(primary_path, span_path, layers)
 
 
 def fetch_all_rows(primary_path: Path) -> list[dict]:
@@ -116,21 +122,19 @@ def main() -> None:
 
         print("=== Step 2: serve the three-state result ===")
         with closing(sqlite.open_readonly(primary_path)) as conn:
-            with sqlite.attached_guard(conn, span_path) as guard:
+            conn.row_factory = sqlite3.Row
+            with sqlite.guarded_read(conn, span_path) as guard:
                 predicate = guard.predicate("r", include_blur=True)
-                cursor = conn.execute(
-                    f"SELECT r.* FROM records r WHERE {predicate.sql} ORDER BY r.record_id",
-                    predicate.params,
+                rows = predicate.fetchall(
+                    "SELECT r.* FROM {primary} r WHERE {predicate} ORDER BY r.record_id"
                 )
-                cursor.row_factory = sqlite3.Row
-                deliverable_rows = [dict(row) for row in cursor.fetchall()]
-
-        annotated = annotate_rows(
-            deliverable_rows,
-            span_member_ids=frozenset(span_ids),
-            id_key="record_id",
-            flag_key="sensitive",
-        )
+                annotated = []
+                for result in rows:
+                    row = dict(result)
+                    row["blurred"] = bool(row["sensitive"])
+                    if row["blurred"]:
+                        row["body"] = "[redacted]"
+                    annotated.append(row)
         all_ids = set(ids)
         served_ids = {row["record_id"] for row in annotated}
         for row in annotated:
@@ -150,7 +154,7 @@ def main() -> None:
         print("=== Step 4: the engine refuses to serve stale isolation ===")
         try:
             with closing(sqlite.open_readonly(primary_path)) as conn:
-                with sqlite.attached_guard(conn, span_path):
+                with sqlite.guarded_read(conn, span_path):
                     print("  (should not reach here)")
         except RedactionDriftError as exc:
             print(f"  RedactionDriftError raised, as expected:\n  -> {exc}\n")
@@ -158,11 +162,11 @@ def main() -> None:
         print("=== Step 5: re-derive the span layer and confirm service is restored ===")
         derive_span_layer(span_path, primary_path, span_ids)
         with closing(sqlite.open_readonly(primary_path)) as conn:
-            with sqlite.attached_guard(conn, span_path) as guard:
+            with sqlite.guarded_read(conn, span_path) as guard:
                 predicate = guard.predicate("r", include_blur=True)
-                count = conn.execute(
-                    f"SELECT COUNT(*) FROM records r WHERE {predicate.sql}", predicate.params
-                ).fetchone()[0]
+                count = predicate.fetchall("SELECT COUNT(*) FROM {primary} r WHERE {predicate}")[0][
+                    0
+                ]
         print(f"  Re-derived. Serving normally again: {count} deliverable rows.")
 
 

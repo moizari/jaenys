@@ -6,13 +6,14 @@ accepted/refused shapes is pinned down independent of any one call site.
 
 The two helpers share the numeric coercion body but differ in domain:
 ``coerce_record_id`` accepts any integral value, while ``coerce_flag`` accepts
-**only** ``0``/``1`` (Fix 1a -- an out-of-domain flag must refuse, not leak).
+only ``0`` or ``1``. An out-of-domain flag must refuse, not leak.
 The shared behavior class therefore uses only flag-domain-safe values; record
 -id-specific and flag-specific cases live in their own sections below.
 """
 
 from __future__ import annotations
 
+import traceback
 from decimal import Decimal
 
 import pytest
@@ -78,6 +79,35 @@ class TestSharedCoercionBehavior:
         with pytest.raises(RedactionDriftError, match=r"<str>"):
             coerce("abc")
 
+    def test_hostile_metaclass_cannot_break_safe_type_name(self, coerce) -> None:
+        class HostileMeta(type):
+            def __getattribute__(cls, name):
+                if name == "__name__":
+                    raise RuntimeError("stored-sensitive-value")
+                return super().__getattribute__(name)
+
+        class HostileValue(metaclass=HostileMeta):
+            pass
+
+        with pytest.raises(RedactionDriftError) as caught:
+            coerce(HostileValue())
+        assert "stored-sensitive-value" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
+    def test_metaclass_name_descriptor_cannot_influence_safe_type_name(self, coerce) -> None:
+        class HostileMeta(type):
+            @property
+            def __name__(cls):
+                return "stored-sensitive-value"
+
+        class HostileValue(metaclass=HostileMeta):
+            pass
+
+        with pytest.raises(RedactionDriftError) as caught:
+            coerce(HostileValue())
+        assert "stored-sensitive-value" not in str(caught.value)
+        assert caught.value.__cause__ is None
+
     def test_message_names_origin_when_given(self, coerce) -> None:
         with pytest.raises(RedactionDriftError, match="my-store"):
             coerce("abc", origin="my-store")
@@ -111,7 +141,7 @@ class TestRecordIdSpecificAccepts:
 
 
 class TestFlagDomainRejections:
-    """``coerce_flag`` refuses any integral value outside ``{0, 1}`` (Fix 1a);
+    """``coerce_flag`` refuses any integral value outside ``{0, 1}``;
     the same values are perfectly valid record ids."""
 
     @pytest.mark.parametrize("value", [2, -1, "7", 42, Decimal("2"), 2.0])
@@ -174,3 +204,56 @@ def test_refusal_reports_value_type_only() -> None:
         coerce_record_id("abc")
     with pytest.raises(RedactionDriftError, match=r"<float>"):
         coerce_record_id(3.7)
+
+
+def test_refusal_traceback_does_not_include_corrupt_bytes() -> None:
+    private_value = b"PRIVATE-RECORD-CONTENT" * 8
+    with pytest.raises(RedactionDriftError) as caught:
+        coerce_record_id(private_value)
+    rendered = "".join(
+        traceback.format_exception(type(caught.value), caught.value, caught.value.__traceback__)
+    )
+    assert "PRIVATE-RECORD-CONTENT" not in rendered
+
+
+def test_custom_integer_conversion_failure_is_sanitized() -> None:
+    class BrokenInteger:
+        def __int__(self) -> int:
+            raise RuntimeError("stored-record-content")
+
+    with pytest.raises(RedactionDriftError) as raised:
+        coerce_record_id(BrokenInteger())
+
+    assert "stored-record-content" not in str(raised.value)
+
+
+def test_custom_integral_comparison_failure_is_sanitized() -> None:
+    class BrokenComparison:
+        def __int__(self) -> int:
+            return 1
+
+        def __eq__(self, _other: object) -> bool:
+            raise RuntimeError("stored-record-content")
+
+    with pytest.raises(RedactionDriftError) as raised:
+        coerce_record_id(BrokenComparison())
+
+    assert "stored-record-content" not in str(raised.value)
+
+
+def test_custom_integral_comparison_truth_failure_is_sanitized() -> None:
+    class BrokenTruth:
+        def __bool__(self) -> bool:
+            raise RuntimeError("stored-record-content")
+
+    class BrokenComparison:
+        def __int__(self) -> int:
+            return 1
+
+        def __eq__(self, _other: object) -> object:
+            return BrokenTruth()
+
+    with pytest.raises(RedactionDriftError) as raised:
+        coerce_record_id(BrokenComparison())
+
+    assert "stored-record-content" not in str(raised.value)

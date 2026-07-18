@@ -4,21 +4,21 @@ This page compares failure behavior. The README defines **redaction drift**
 here:
 https://github.com/moizari/jaenys#what-is-redaction-drift.
 
-Jaenys 0.1.0 is a span-aware, prove-or-refuse serving guard. It is not a
+Jaenys is a span-aware, prove-or-refuse serving guard. It is not a
 detector, proxy, scheduler, or database permission system.
 
 ## Summary matrix
 
-| Drift scenario | Scrub once at ingest | Re-sync or delta indexing | Permission-aware search | Postgres RLS | Jaenys 0.1.0 |
+| Drift scenario | Scrub once at ingest | Re-sync or delta indexing | Permission-aware search | Postgres RLS | Jaenys |
 |---|---|---|---|---|---|
 | Record flagged after index build | Usually missed until re-ingest | Usually fixed after next sync | Depends on permission source and sync timing | Catches only paths routed through Postgres rows | Refuses until derivation is rebuilt |
 | Span-sensitive context | Usually per-record only | Usually per-record only unless custom span logic exists | Usually per-document or per-row | Per-row policy, not contextual spans | Hides whole derived spans |
 | Missing exclusion layer | Often behaves like "exclude nothing" | Depends on job and serving code | Depends on backend behavior | Not applicable if data never leaves Postgres | Refuses when freshness cannot be proven |
-| Zero-flag span-store loss | Usually invisible | Usually invisible unless separately audited | Depends on metadata model | Not applicable to external span stores | SQL path refuses when a drift witness exists |
+| Zero-flag span-store loss | Usually invisible | Usually invisible unless separately audited | Depends on metadata model | Not applicable to external span stores | Refuses with a primary SQL witness or an independent adapter receipt |
 | Corrupt flag value | Often treated as falsey or truthy by accident | Depends on parser | Depends on backend | Depends on column constraints | Refuses outside strict `{0, 1}` |
 | Span membership changed without flag change | Usually invisible | Often invisible if sync keys are flag-based | Depends on index design | Not represented unless modeled separately | Materialized guards refuse on re-verification |
 | Vector or document store outside SQL | Common target | Common target | Native to some systems | Does not apply | Covered through adapters or materialized guards |
-| Refusal output | Varies | Varies | Varies | Varies | Counts-only, no record content |
+| Refusal output | Varies | Varies | Varies | Varies | Metadata-only; status is counts-only |
 
 ## Scrub once at ingest
 
@@ -60,7 +60,7 @@ questions:
   normal output?
 
 If permissions change after indexing, permission-aware search has a similar
-freshness problem. The same prove-or-refuse idea applies, but Jaenys 0.1.0
+freshness problem. The same prove-or-refuse idea applies, but Jaenys
 models sensitivity flags and spans rather than user-specific ACLs.
 
 ## Postgres row-level security
@@ -84,7 +84,8 @@ caller owns detection and derivation:
 1. Write live flags in the primary store.
 2. Derive span members and a mirror from those flags.
 3. Serve only through a guard that verifies both layers.
-4. Re-run derivation after any flag change.
+4. Re-run derivation after any relevant flag, content, ordering, or policy
+   change.
 
 When the layers agree, the guard produces predicates or filtered rows. When
 they do not agree, it raises `RedactionDriftError`.

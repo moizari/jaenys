@@ -33,6 +33,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Security",
     "Topic :: Database",
@@ -43,6 +44,12 @@ classifiers = [
 # StoreAdapter protocol), so nothing here can go stale or need patching.
 dependencies = []
 
+[project.optional-dependencies]
+# The full-screen shell. Only jaenys.shell imports these; the engine, the CLI,
+# and the plain console run without them. Textual already depends on Rich, but
+# the shell imports Rich directly, so it is declared here too.
+shell = ["textual>=8.2", "rich>=13"]
+
 [project.urls]
 Homepage = "https://github.com/moizari/jaenys"
 Repository = "https://github.com/moizari/jaenys"
@@ -52,16 +59,20 @@ Issues = "https://github.com/moizari/jaenys/issues"
 jaenys = "jaenys.cli:main"
 
 [dependency-groups]
-dev = ["pytest", "ruff"]
+dev = ["pytest", "ruff", "textual>=8.2"]
+integration = ["psycopg[binary]>=3.2", "pymongo>=4.10", "redis>=5"]
 
 [tool.hatch.version]
 path = "src/jaenys/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/jaenys", "src/local_llm_guard"]
+core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 include = [
+    "/.github",
     "/src",
     "/tests",
     "/examples",
@@ -77,3 +88,7 @@ include = [
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.lint]
+# The formatter cannot split a long string, so the line length is enforced too.
+extend-select = ["E501"]
